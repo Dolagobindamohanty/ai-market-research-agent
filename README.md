@@ -1,10 +1,10 @@
 # AI Market Research Agent
 
-Autonomous market & competitor research agent built with **Python, LangChain, Tavily, OpenAI/Gemini, and Streamlit**.
+Autonomous market & competitor research agent built with **Python, LangChain,  DuckDuckGo,, OpenAI/Gemini, and Streamlit**.
 
 Given a topic, the agent:
 1. Plans focused sub-queries
-2. Searches the web in parallel with Tavily
+2. Searches the web in parallel with DuckDuckGo
 3. Deduplicates & ranks sources
 4. Synthesizes a structured report containing:
    - Executive Summary
