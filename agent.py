@@ -1,15 +1,53 @@
 import os
+import re
 import json
 import concurrent.futures
 from typing import List, Dict, Any, Optional
 from datetime import datetime
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from langchain_openai import ChatOpenAI
 from langchain_google_genai import ChatGoogleGenerativeAI
 from ddgs import DDGS
 from langchain_core.messages import HumanMessage, SystemMessage
+from tenacity import (
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 from prompts import PLANNER_PROMPT, SYNTHESIS_PROMPT
+
+
+STOPWORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "are", "was",
+    "were", "has", "have", "had", "will", "can", "may", "not", "but",
+    "you", "your", "its", "our", "their", "about", "into", "over", "than",
+    "then", "they", "them", "these", "those", "what", "when", "where",
+    "which", "who", "why", "how", "all", "any", "both", "each", "few",
+    "more", "most", "other", "some", "such", "only", "own", "same", "too",
+    "very", "just", "also", "market", "markets", "industry", "report",
+    "reports",
+}
+
+# Relative trust weights for well-known sources. Unlisted domains use 0.5.
+TRUSTED_DOMAINS = {
+    "reuters.com": 1.0,
+    "bloomberg.com": 0.95,
+    "ft.com": 0.95,
+    "wsj.com": 0.95,
+    "economist.com": 0.9,
+    "mckinsey.com": 0.9,
+    "gartner.com": 0.9,
+    "statista.com": 0.9,
+    "forbes.com": 0.85,
+    "wikipedia.org": 0.85,
+    "techcrunch.com": 0.8,
+    "crunchbase.com": 0.8,
+    "gov": 0.9,
+    "edu": 0.85,
+}
 
 
 class MarketResearchAgent:
@@ -33,7 +71,7 @@ class MarketResearchAgent:
     def _init_llm(self, temperature: float):
         if self.model_provider == "gemini" and self.google_api_key:
             return ChatGoogleGenerativeAI(
-                model="gemini-3.5-flash",
+                model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
                 google_api_key=self.google_api_key,
                 temperature=temperature,
             )
@@ -100,40 +138,48 @@ class MarketResearchAgent:
 
         return lines[:6] if lines else [topic]
 
+    @retry(
+        retry=retry_if_exception_type(Exception),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=1, max=8),
+        reraise=True,
+    )
+    def _search_once(self, query: str) -> List[Dict[str, Any]]:
+        """
+        Single DuckDuckGo request. Raises on failure (including an empty
+        result set) so tenacity can retry transient rate limits.
+        """
+        results = DDGS().text(
+            query,
+            max_results=self.search_max_results
+        )
+
+        if not results:
+            raise RuntimeError("DuckDuckGo returned no results")
+
+        return results
+
     def search(self, query: str) -> List[Dict[str, Any]]:
         """
-        Search DuckDuckGo directly using the ddgs package.
+        Search DuckDuckGo directly using the ddgs package with retries.
         Returns structured results.
         """
 
         try:
             print(f"Searching DuckDuckGo: {query}")
 
-            results = DDGS().text(
-                query,
-                max_results=self.search_max_results
-            )
+            results = self._search_once(query)
 
-            cleaned = []
-
-            for item in results:
-                cleaned.append(
-                    {
-                        "title": item.get(
-                            "title",
-                            "Untitled"
-                        ),
-                        "url": item.get(
-                            "href",
-                            ""
-                        ),
-                        "content": item.get(
-                            "body",
-                            ""
-                        ),
-                        "score": 0.7,
-                    }
-                )
+            cleaned = [
+                {
+                    "title": item.get("title", "Untitled"),
+                    "url": item.get("href", ""),
+                    "content": item.get("body", ""),
+                    # Real score is assigned during dedupe/ranking.
+                    "score": 0.0,
+                }
+                for item in results
+            ]
 
             print(
                 f"Found {len(cleaned)} results for: {query}"
@@ -184,6 +230,88 @@ class MarketResearchAgent:
 
         return results
 
+    @staticmethod
+    def _normalize_url(url: str) -> str:
+        """
+        Normalize a URL for dedupe: lowercase host, drop www, trailing
+        slash, fragment, and tracking parameters (utm_*).
+        """
+        parsed = urlparse((url or "").strip())
+
+        host = parsed.netloc.lower()
+        if host.startswith("www."):
+            host = host[4:]
+
+        query = urlencode(
+            [
+                (key, value)
+                for key, value in parse_qsl(
+                    parsed.query,
+                    keep_blank_values=True
+                )
+                if not key.lower().startswith("utm_")
+            ]
+        )
+
+        return urlunparse(
+            (
+                parsed.scheme.lower(),
+                host,
+                parsed.path.rstrip("/"),
+                "",
+                query,
+                "",
+            )
+        )
+
+    @staticmethod
+    def _tokenize(text: str) -> set:
+        return {
+            token
+            for token in re.findall(r"[a-z0-9]+", text.lower())
+            if len(token) > 2 and token not in STOPWORDS
+        }
+
+    def _score_result(
+        self,
+        item: Dict[str, Any],
+        query: str
+    ) -> float:
+        """
+        Score a result from 0-1 using query relevance, source trust,
+        content depth, and recency. Deterministic and API-free.
+        """
+        title = item.get("title") or ""
+        content = item.get("content") or ""
+        url = item.get("url") or ""
+
+        query_tokens = self._tokenize(query)
+
+        if query_tokens:
+            haystack = self._tokenize(f"{title} {title} {content}")
+            relevance = len(query_tokens & haystack) / len(query_tokens)
+        else:
+            relevance = 0.0
+
+        host = urlparse(url).netloc.lower()
+        if host.startswith("www."):
+            host = host[4:]
+
+        trust = 0.5
+        for domain, domain_score in TRUSTED_DOMAINS.items():
+            if host == domain or host.endswith(f".{domain}"):
+                trust = domain_score
+                break
+
+        depth = min(len(content) / 600, 1.0)
+
+        current_year = str(datetime.now().year)
+        recency = 0.1 if current_year in f"{content} {url}" else 0.0
+
+        score = 0.5 * relevance + 0.3 * trust + 0.2 * depth + recency
+
+        return round(min(score, 1.0), 3)
+
     def deduplicate_and_rank(
         self,
         all_results: Dict[str, List[Dict]]
@@ -196,19 +324,20 @@ class MarketResearchAgent:
 
             for item in items:
 
-                url = (
+                normalized = self._normalize_url(
                     item.get("url") or ""
-                ).rstrip("/")
+                )
 
-                if not url:
+                if not normalized:
                     continue
 
-                if url in seen_urls:
+                if normalized in seen_urls:
                     continue
 
-                seen_urls.add(url)
+                seen_urls.add(normalized)
 
                 item["source_query"] = query
+                item["score"] = self._score_result(item, query)
 
                 unique.append(item)
 

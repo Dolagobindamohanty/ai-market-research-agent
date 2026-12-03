@@ -49,13 +49,3 @@ Search Results:
 
 Research Topic: {topic}
 """
-
-RE_RANK_PROMPT = """You are a research quality filter.
-Given a list of search results for a specific query, select and rank the most relevant and trustworthy ones.
-Remove near-duplicates and low-quality content.
-Return the top results as a clean JSON list of objects with keys: title, url, content, score (1-10).
-
-Query: {query}
-Results:
-{results}
-"""
